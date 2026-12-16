@@ -8,6 +8,12 @@ answers:
 1. **The meta-search:**
    - **Engines:** Yahoo, DuckDuckGo and Bing (all three serve Bing's index,
      so only one of them is asked per search) and Yandex (its own index).
+   - **Bing's two deployments:** `www.bing.com` and its Chinese deployment
+     `cn.bing.com` serve the same page structure. The first search asks both
+     at once and remembers whichever answers; later searches go straight to
+     it and fall back to the other if it stops answering. This is what keeps
+     Bing available from mainland China, where `www.bing.com` is often
+     unreachable. The same choice applies to Bing's news and images sources.
    - **Which engines are asked:**
      - every engine keeps a running record of how often it answers, how fast,
        and how many results it gives;

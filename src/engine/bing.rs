@@ -1,28 +1,148 @@
-//! Bing's web results (www.bing.com/search): a GET with the query, the
-//! country `cc` and the options its own controls set, from a fresh
-//! [`super::browser`] client; results in `li.b_algo`. Each link is a
-//! `bing.com/ck/a?…&u=a1<base64url>` click-through whose `u` carries the
-//! destination, decoded here.
+//! Bing's web results (`www.bing.com/search` and its Chinese deployment
+//! `cn.bing.com/search`): a GET with the query, the country `cc` and the
+//! options its own controls set, from a fresh [`super::browser`] client;
+//! results in `li.b_algo`. Each link is a `bing.com/ck/a?…&u=a1<base64url>`
+//! click-through whose `u` carries the destination, decoded here.
+//!
+//! The two deployments share their page structure. `www.bing.com` is often
+//! unreachable from mainland China, where `cn.bing.com` answers instead (and
+//! elsewhere `cn.bing.com` redirects to `www.bing.com`). The first search
+//! asks both at once and remembers whichever answers; later searches go
+//! straight to it and fall back to the other if it stops answering.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use futures::stream::{FuturesUnordered, StreamExt};
 use scraper::{Html, Selector};
 
 use super::{Engine, EngineError, Hit, SafeSearch, SearchFuture, SearchRequest, TimeLimit, browser};
 use crate::text::squash;
 
+/// Bing's international deployment.
+const INTL: &str = "https://www.bing.com/search";
+/// Its deployment for mainland China, which answers where the international
+/// one is blocked.
+const CN: &str = "https://cn.bing.com/search";
+/// No endpoint is known to answer yet.
+const UNKNOWN: usize = usize::MAX;
+
+/// The endpoint to ask, or the two of them while which one answers is still
+/// unknown. A single endpoint (tests) is asked directly.
+pub(crate) struct Endpoints {
+    urls: Vec<String>,
+    preferred: AtomicUsize,
+}
+
+impl Endpoints {
+    pub(crate) fn single(url: String) -> Self {
+        Self { urls: vec![url], preferred: AtomicUsize::new(0) }
+    }
+
+    /// The production pair: international first, China as the alternative.
+    pub(crate) fn both() -> Self {
+        Self { urls: vec![INTL.into(), CN.into()], preferred: AtomicUsize::new(UNKNOWN) }
+    }
+
+    pub(crate) fn from<I: IntoIterator<Item = String>>(urls: I) -> Self {
+        let urls: Vec<String> = urls.into_iter().collect();
+        assert!(!urls.is_empty(), "at least one endpoint");
+        let preferred = if urls.len() == 1 { 0 } else { UNKNOWN };
+        Self { urls, preferred: AtomicUsize::new(preferred) }
+    }
+
+    /// Ask the remembered endpoint, or race all of them when none is known
+    /// yet; fall back to the others when the remembered one fails. The first
+    /// endpoint to answer becomes the remembered one.
+    pub(crate) async fn ask<'a, T, F, Fut>(&'a self, attempt: F) -> Result<T, EngineError>
+    where
+        T: 'a,
+        F: Fn(&'a str) -> Fut + Copy + Sync,
+        Fut: Future<Output = Result<T, EngineError>> + Send + 'a,
+    {
+        if self.urls.len() == 1 {
+            return attempt(&self.urls[0]).await;
+        }
+        let preferred = self.preferred.load(Ordering::Relaxed);
+        if preferred < self.urls.len() {
+            match attempt(&self.urls[preferred]).await {
+                Ok(value) => return Ok(value),
+                Err(first) => {
+                    let mut failure = first;
+                    for (index, url) in self.urls.iter().enumerate().filter(|(i, _)| *i != preferred) {
+                        match attempt(url).await {
+                            Ok(value) => {
+                                self.preferred.store(index, Ordering::Relaxed);
+                                return Ok(value);
+                            }
+                            Err(error) => failure = combine(failure, error),
+                        }
+                    }
+                    return Err(failure);
+                }
+            }
+        }
+        let mut attempts = FuturesUnordered::new();
+        for (index, url) in self.urls.iter().enumerate() {
+            attempts.push(async move { (index, attempt(url).await) });
+        }
+        let mut failure: Option<EngineError> = None;
+        while let Some((index, result)) = attempts.next().await {
+            match result {
+                Ok(value) => {
+                    self.preferred.store(index, Ordering::Relaxed);
+                    return Ok(value);
+                }
+                Err(error) => {
+                    failure = Some(match failure {
+                        Some(seen) => combine(seen, error),
+                        None => error,
+                    })
+                }
+            }
+        }
+        Err(failure.expect("at least one endpoint"))
+    }
+}
+
+/// The failure to report when every endpoint failed: a refusal if there was
+/// one (the engine said no, so rest it), otherwise the latest failure.
+fn combine(first: EngineError, next: EngineError) -> EngineError {
+    if next.is_refusal() {
+        next
+    } else if first.is_refusal() {
+        first
+    } else {
+        next
+    }
+}
+
 pub struct Bing {
     sessions: browser::Sessions,
-    endpoint: String,
+    endpoints: Endpoints,
 }
 
 impl Bing {
-    /// A fresh browser for every search ([`browser::Sessions`]).
+    /// A fresh browser for every search ([`browser::Sessions`]). Asks both of
+    /// Bing's deployments: `www.bing.com` and, for mainland China, `cn.bing.com`.
     pub fn new(timeout: std::time::Duration) -> Self {
-        Self { sessions: browser::Sessions::Fresh(timeout), endpoint: "https://www.bing.com/search".into() }
+        Self { sessions: browser::Sessions::Fresh(timeout), endpoints: Endpoints::both() }
     }
 
     /// Tests point this at a fake.
     pub fn with_endpoint(http: wreq::Client, endpoint: &str) -> Self {
-        Self { sessions: browser::Sessions::Fixed(http, browser::Family::Chromium), endpoint: endpoint.to_string() }
+        Self {
+            sessions: browser::Sessions::Fixed(http, browser::Family::Chromium),
+            endpoints: Endpoints::single(endpoint.to_string()),
+        }
+    }
+
+    /// Tests race and fall back between several fakes.
+    pub fn with_endpoints(http: wreq::Client, endpoints: &[&str]) -> Self {
+        Self {
+            sessions: browser::Sessions::Fixed(http, browser::Family::Chromium),
+            endpoints: Endpoints::from(endpoints.iter().map(|e| e.to_string())),
+        }
     }
 }
 
@@ -40,15 +160,19 @@ impl Engine for Bing {
     }
 
     fn search_request<'a>(&'a self, req: &'a SearchRequest) -> SearchFuture<'a> {
-        Box::pin(async move {
-            let (http, family) = self.sessions.open();
-            let mut request = http.get(&self.endpoint).query(&params(req, today()));
-            if let Some(language) = req.country.as_deref().and_then(|c| browser::accept_language(c, family)) {
-                request = request.header("accept-language", language);
-            }
-            let body = browser::read_page(request, "b_algo").await?;
-            parse(&body, req.limit)
-        })
+        Box::pin(async move { self.endpoints.ask(|endpoint| async move { self.ask(endpoint, req).await }).await })
+    }
+}
+
+impl Bing {
+    async fn ask(&self, endpoint: &str, req: &SearchRequest) -> Result<Vec<Hit>, EngineError> {
+        let (http, family) = self.sessions.open();
+        let mut request = http.get(endpoint).query(&params(req, today()));
+        if let Some(language) = req.country.as_deref().and_then(|c| browser::accept_language(c, family)) {
+            request = request.header("accept-language", language);
+        }
+        let body = browser::read_page(request, "b_algo").await?;
+        parse(&body, req.limit)
     }
 }
 
@@ -210,5 +334,56 @@ mod tests {
 
     fn params_of_plain() -> Vec<(&'static str, String)> {
         params(&SearchRequest::new("rust", 5), 1)
+    }
+
+    async fn only_fast(endpoint: &str) -> Result<i32, EngineError> {
+        if endpoint.contains("fast") { Ok(1) } else { std::future::pending().await }
+    }
+
+    async fn only_a(endpoint: &str) -> Result<i32, EngineError> {
+        if endpoint.contains("a.") { Ok(1) } else { Err(EngineError::Transport("down".into())) }
+    }
+
+    async fn only_b(endpoint: &str) -> Result<i32, EngineError> {
+        if endpoint.contains("b.") { Ok(1) } else { Err(EngineError::Transport("down".into())) }
+    }
+
+    async fn b_is_a_refusal(endpoint: &str) -> Result<i32, EngineError> {
+        if endpoint.contains("a.") {
+            Err(EngineError::Transport("unreachable".into()))
+        } else {
+            Err(EngineError::Refused("bot challenge".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_search_races_the_endpoints_and_remembers_the_first_to_answer() {
+        let endpoints =
+            Endpoints::from(["https://slow.example/search", "https://fast.example/search"].map(String::from));
+        // The slow endpoint never answers: the fast one's result comes back.
+        let got =
+            tokio::time::timeout(std::time::Duration::from_secs(1), endpoints.ask(only_fast)).await.expect("answered");
+        assert_eq!(got, Ok(1));
+        assert_eq!(endpoints.preferred.load(Ordering::Relaxed), 1, "the answering endpoint is remembered");
+    }
+
+    #[tokio::test]
+    async fn a_remembered_endpoint_is_asked_alone_and_the_other_is_a_fallback() {
+        let endpoints = Endpoints::from(["https://a.example/search", "https://b.example/search"].map(String::from));
+        endpoints.preferred.store(0, Ordering::Relaxed);
+        let got = endpoints.ask(only_a).await.unwrap();
+        assert_eq!(got, 1);
+        assert_eq!(endpoints.preferred.load(Ordering::Relaxed), 0, "the remembered endpoint answered");
+
+        // The remembered one fails: the other is tried and remembered.
+        let _: i32 = endpoints.ask(only_b).await.unwrap();
+        assert_eq!(endpoints.preferred.load(Ordering::Relaxed), 1, "the fallback is remembered");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_from_the_last_endpoint_is_reported_as_one() {
+        let endpoints = Endpoints::from(["https://a.example/search", "https://b.example/search"].map(String::from));
+        let result: Result<i32, EngineError> = endpoints.ask(b_is_a_refusal).await;
+        assert!(matches!(result, Err(EngineError::Refused(_))), "a refusal trips the breaker: {result:?}");
     }
 }

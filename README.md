@@ -67,7 +67,9 @@ messages up and down the world tree.
   the past day, week, month or year, filtered by safe search, and paged.
 - **A meta-search, not one engine:** Yahoo, DuckDuckGo, Bing and Yandex,
   plus Wikipedia's and Grokipedia's best page. Results are merged and ranked
-  by how many engines agree and how well they match the query.
+  by how many engines agree and how well they match the query. Bing is asked
+  through whichever of its deployments answers (`www.bing.com` or, from
+  mainland China, `cn.bing.com`).
 - **Resilient:** every engine has its own pace, health record and circuit
   breaker. One engine refusing never stops a search.
 - **Readable pages:** HTML becomes text with headings, lists, tables and

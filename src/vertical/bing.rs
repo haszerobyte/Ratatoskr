@@ -1,6 +1,8 @@
 //! Bing's news (`/news/infinitescrollajax`) and images (`/images/async`): the
 //! HTML fragments its result pages load as they scroll, from a fresh
-//! [`browser`] session.
+//! [`browser`] session. Both of Bing's deployments (`www.bing.com`, and
+//! `cn.bing.com` for mainland China) serve the same fragments; whichever
+//! answers is remembered, as in [`crate::engine::bing`].
 //! - A news card is a `div.newsitem` whose attributes carry the article's
 //!   `url`, `data-title` and `data-author`; its age is a span's `aria-label`.
 //! - An image's metadata is the JSON in its `a.iusc` link's `m` attribute
@@ -10,33 +12,57 @@ use scraper::{Html, Selector};
 use serde_json::Value;
 
 use super::{ImageResult, NewsResult, Source, SourceFuture, date_from_age, now_unix};
+use crate::engine::bing::Endpoints;
 use crate::engine::{EngineError, SearchRequest, TimeLimit, browser};
 use crate::text::squash;
 
 const SITE: &str = "https://www.bing.com";
+const CN_SITE: &str = "https://cn.bing.com";
 
 pub struct Bing {
     sessions: browser::Sessions,
-    site: String,
+    sites: Endpoints,
 }
 
 impl Bing {
-    /// A fresh browser for every search ([`browser::Sessions`]).
+    /// A fresh browser for every search ([`browser::Sessions`]). Asks both of
+    /// Bing's deployments: `www.bing.com` and, for mainland China, `cn.bing.com`.
     pub fn new(timeout: std::time::Duration) -> Self {
-        Self { sessions: browser::Sessions::Fresh(timeout), site: SITE.into() }
+        Self {
+            sessions: browser::Sessions::Fresh(timeout),
+            sites: Endpoints::from([SITE.to_string(), CN_SITE.to_string()]),
+        }
     }
 
     /// Tests point this at a fake.
     pub fn with_site(http: wreq::Client, site: &str) -> Self {
         Self {
             sessions: browser::Sessions::Fixed(http, browser::Family::Chromium),
-            site: site.trim_end_matches('/').into(),
+            sites: Endpoints::single(site.trim_end_matches('/').into()),
         }
     }
 
-    async fn page(&self, path: &str, params: &[(&'static str, String)], marker: &str) -> Result<String, EngineError> {
-        let (http, _) = self.sessions.open();
-        browser::read_page(http.get(format!("{}{path}", self.site)).query(params), marker).await
+    /// Tests race and fall back between several fakes.
+    pub fn with_sites(http: wreq::Client, sites: &[&str]) -> Self {
+        Self {
+            sessions: browser::Sessions::Fixed(http, browser::Family::Chromium),
+            sites: Endpoints::from(sites.iter().map(|s| s.trim_end_matches('/').to_string())),
+        }
+    }
+
+    async fn page(
+        &self,
+        path: &str,
+        params: &[(&'static str, String)],
+        marker: &str,
+    ) -> Result<(String, String), EngineError> {
+        self.sites
+            .ask(|site| async move {
+                let (http, _) = self.sessions.open();
+                let body = browser::read_page(http.get(format!("{site}{path}")).query(params), marker).await?;
+                Ok((body, site.to_string()))
+            })
+            .await
     }
 }
 
@@ -89,6 +115,11 @@ pub fn images_params(req: &SearchRequest) -> Vec<(&'static str, String)> {
 
 /// News cards from Bing's news fragment.
 pub fn parse_news(page: &str, limit: usize, now: i64) -> Result<Vec<NewsResult>, EngineError> {
+    parse_news_at(page, limit, now, SITE)
+}
+
+/// [`parse_news`], with relative image addresses resolved against `site`.
+pub fn parse_news_at(page: &str, limit: usize, now: i64, site: &str) -> Result<Vec<NewsResult>, EngineError> {
     let document = Html::parse_document(page);
     let card = Selector::parse("div.newsitem").expect("selector");
     let snippet = Selector::parse(".snippet").expect("selector");
@@ -111,7 +142,7 @@ pub fn parse_news(page: &str, limit: usize, now: i64) -> Result<Vec<NewsResult>,
             })
             .map(|src| {
                 if src.starts_with('/') {
-                    format!("{SITE}{}", src.split('&').next().unwrap_or(src))
+                    format!("{site}{}", src.split('&').next().unwrap_or(src))
                 } else {
                     src.to_string()
                 }
@@ -142,6 +173,11 @@ pub fn parse_news(page: &str, limit: usize, now: i64) -> Result<Vec<NewsResult>,
 
 /// Images from Bing's images fragment.
 pub fn parse_images(page: &str, limit: usize) -> Result<Vec<ImageResult>, EngineError> {
+    parse_images_at(page, limit, SITE)
+}
+
+/// [`parse_images`], with relative detail links resolved against `site`.
+pub fn parse_images_at(page: &str, limit: usize, site: &str) -> Result<Vec<ImageResult>, EngineError> {
     let document = Html::parse_document(page);
     let link = Selector::parse("a.iusc[m]").expect("selector");
     let mut images = Vec::new();
@@ -161,7 +197,7 @@ pub fn parse_images(page: &str, limit: usize) -> Result<Vec<ImageResult>, Engine
             anchor
                 .value()
                 .attr("href")
-                .and_then(|href| url::Url::parse(&format!("{SITE}{href}")).ok())
+                .and_then(|href| url::Url::parse(&format!("{site}{href}")).ok())
                 .and_then(|u| u.query_pairs().find(|(k, _)| k == key).and_then(|(_, v)| v.parse::<u32>().ok()))
         };
         images.push(ImageResult {
@@ -183,14 +219,18 @@ pub fn parse_images(page: &str, limit: usize) -> Result<Vec<ImageResult>, Engine
     Ok(images)
 }
 
+/// A fragment's parser: the page, the limit, the time now (for ages), and
+/// the deployment the page came from (for relative image addresses).
+type Parser<T> = fn(&str, usize, i64, &str) -> Result<Vec<T>, EngineError>;
+
 /// One of Bing's result kinds as a [`Source`]: which fragment, how to ask
-/// for it, and its parser (given the time now, for ages).
+/// for it, and its parser.
 pub struct Feed<T> {
     site: Bing,
     path: &'static str,
     marker: &'static str,
     params: fn(&SearchRequest) -> Vec<(&'static str, String)>,
-    parse: fn(&str, usize, i64) -> Result<Vec<T>, EngineError>,
+    parse: Parser<T>,
 }
 
 impl Bing {
@@ -201,7 +241,7 @@ impl Bing {
             path: "/news/infinitescrollajax",
             marker: "newsitem",
             params: news_params,
-            parse: parse_news,
+            parse: parse_news_at,
         }
     }
 
@@ -212,7 +252,7 @@ impl Bing {
             path: "/images/async",
             marker: "iusc",
             params: images_params,
-            parse: |page, limit, _now| parse_images(page, limit),
+            parse: |page, limit, _now, site| parse_images_at(page, limit, site),
         }
     }
 }
@@ -223,8 +263,8 @@ impl<T: Send + 'static> Source<T> for Feed<T> {
     }
     fn search<'a>(&'a self, request: &'a SearchRequest) -> SourceFuture<'a, T> {
         Box::pin(async move {
-            let page = self.site.page(self.path, &(self.params)(request), self.marker).await?;
-            (self.parse)(&page, request.limit, now_unix())
+            let (page, site) = self.site.page(self.path, &(self.params)(request), self.marker).await?;
+            (self.parse)(&page, request.limit, now_unix(), &site)
         })
     }
 }
@@ -267,5 +307,28 @@ mod tests {
         assert!(news.contains(&("qft", "interval=\"8\"".into())));
         let images = images_params(&req);
         assert!(images.contains(&("first", "36".into())) && images.contains(&("qft", "+filterui:age-lt10080".into())));
+    }
+
+    /// The news fragment's relative image addresses are resolved against
+    /// whichever deployment answered: cn.bing.com's own host is kept.
+    #[test]
+    fn a_cn_news_fragment_keeps_its_own_host_in_image_addresses() {
+        let tiny = r#"<div class="newsitem" url="https://example.cn/a" data-title="t" data-author="a">
+            <a class="image"><img data-src="/th?id=OIP.x&w=1"></a><div class="snippet">s</div></div>"#;
+        let news = parse_news_at(tiny, 5, 0, "https://cn.bing.com").unwrap();
+        assert_eq!(news[0].image, "https://cn.bing.com/th?id=OIP.x");
+        let news = parse_news(tiny, 5, 0).unwrap();
+        assert_eq!(news[0].image, "https://www.bing.com/th?id=OIP.x", "the default stays www.bing.com");
+    }
+
+    /// The images fragment's relative detail links resolve against whichever
+    /// deployment answered too, so the size still parses from cn.bing.com.
+    #[test]
+    fn a_cn_images_fragment_keeps_its_own_host_in_detail_links() {
+        let tiny = r#"<a class="iusc" m='{"t":"t","murl":"https://e.cn/a.jpg","turl":"https://e.cn/t.jpg","purl":"https://e.cn/p"}' href="/images/search?view=detailV2&amp;exph=1600&amp;expw=2400"></a>"#;
+        let images = parse_images_at(tiny, 5, "https://cn.bing.com").unwrap();
+        assert_eq!((images[0].width, images[0].height), (Some(2400), Some(1600)));
+        let images = parse_images(tiny, 5).unwrap();
+        assert_eq!((images[0].width, images[0].height), (Some(2400), Some(1600)), "the default still works");
     }
 }

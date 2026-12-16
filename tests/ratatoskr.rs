@@ -684,6 +684,101 @@ async fn bing_reads_results_and_sends_the_options() {
     assert_eq!(hits[0].url, "https://www.raspberrypi.com/");
 }
 
+/// From mainland China www.bing.com is often unreachable while cn.bing.com
+/// answers: the first search asks both and falls back to whichever answers,
+/// and later searches go straight to it.
+#[tokio::test]
+async fn bing_asks_both_deployments_when_one_is_unreachable() {
+    let cn_hits = Arc::new(AtomicUsize::new(0));
+    let intl_hits = Arc::new(AtomicUsize::new(0));
+    // The international deployment refuses to answer (as it would be blocked
+    // from mainland China, or time out); the Chinese one answers.
+    let intl = serve(Router::new().route(
+        "/search",
+        get({
+            let intl_hits = intl_hits.clone();
+            move || {
+                let intl_hits = intl_hits.clone();
+                async move {
+                    intl_hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+    let cn = serve(Router::new().route(
+        "/search",
+        get({
+            let cn_hits = cn_hits.clone();
+            move |axum::extract::RawQuery(_query): axum::extract::RawQuery| {
+                let cn_hits = cn_hits.clone();
+                async move {
+                    cn_hits.fetch_add(1, Ordering::SeqCst);
+                    ([(header::CONTENT_TYPE, "text/html")], include_str!("fixtures/meta/bing_results.html"))
+                        .into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+    let bing = ratatoskr::engine::bing::Bing::with_endpoints(
+        browser::client(Duration::from_secs(5)),
+        &[&format!("{intl}/search"), &format!("{cn}/search")],
+    );
+    let request = ratatoskr::SearchRequest::new("raspberry pi", 3);
+    let first = bing.search_request(&request).await.unwrap();
+    assert_eq!(first[0].url, "https://www.raspberrypi.com/");
+    assert!(cn_hits.load(Ordering::SeqCst) >= 1, "the Chinese deployment answered");
+    let (intl_after_first, cn_after_first) = (intl_hits.load(Ordering::SeqCst), cn_hits.load(Ordering::SeqCst));
+
+    // The next search goes straight to the endpoint that answered.
+    let second = bing.search_request(&ratatoskr::SearchRequest::new("tokio", 3)).await.unwrap();
+    assert!(!second.is_empty());
+    assert_eq!(cn_hits.load(Ordering::SeqCst), cn_after_first + 1, "the fallback is remembered");
+    assert_eq!(intl_hits.load(Ordering::SeqCst), intl_after_first, "the unreachable endpoint is not asked again");
+}
+
+/// A remembered endpoint that later fails falls back to the other, and that
+/// one is remembered in its place.
+#[tokio::test]
+async fn bing_falls_back_when_the_remembered_deployment_stops_answering() {
+    let intl_calls = Arc::new(AtomicUsize::new(0));
+    let cn_calls = Arc::new(AtomicUsize::new(0));
+    let (i, c) = (intl_calls.clone(), cn_calls.clone());
+    // The international deployment is down from the start (as it is from
+    // mainland China); the Chinese one answers everything.
+    let intl = serve(Router::new().route(
+        "/search",
+        get(move || {
+            i.fetch_add(1, Ordering::SeqCst);
+            async { StatusCode::SERVICE_UNAVAILABLE.into_response() }
+        }),
+    ))
+    .await;
+    let cn = serve(Router::new().route(
+        "/search",
+        get(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            async {
+                ([(header::CONTENT_TYPE, "text/html")], include_str!("fixtures/meta/bing_results.html")).into_response()
+            }
+        }),
+    ))
+    .await;
+    let bing = ratatoskr::engine::bing::Bing::with_endpoints(
+        browser::client(Duration::from_secs(5)),
+        &[&format!("{intl}/search"), &format!("{cn}/search")],
+    );
+    assert!(!bing.search("a", 2).await.unwrap().is_empty());
+    let intl_after_first = intl_calls.load(Ordering::SeqCst);
+    let cn_after_first = cn_calls.load(Ordering::SeqCst);
+    assert!(!bing.search("b", 2).await.unwrap().is_empty());
+    assert!(!bing.search("c", 2).await.unwrap().is_empty());
+    assert_eq!(cn_calls.load(Ordering::SeqCst), cn_after_first + 2, "the working deployment is remembered");
+    assert_eq!(intl_calls.load(Ordering::SeqCst), intl_after_first, "the dead one is not asked again");
+}
+
 /// DuckDuckGo's news, end to end: the results page hands out the vqd token,
 /// which the JSON request carries back; a 202 challenge is a refusal.
 #[tokio::test]
@@ -731,4 +826,53 @@ async fn bing_news_reads_its_cards() {
     let news = bing.search(&ratatoskr::SearchRequest::new("raspberry pi", 2)).await.unwrap();
     assert_eq!(news.len(), 2);
     assert!(news[0].url.starts_with("https://www.msn.com/"));
+}
+
+/// Bing's verticals use the same CN-first, international-fallback endpoint
+/// choice as the web engine: a dead international deployment falls through to
+/// the Chinese one, which is remembered for the next search.
+#[tokio::test]
+async fn bing_news_falls_back_to_the_chinese_deployment() {
+    use ratatoskr::vertical::Source;
+    let cn_hits = Arc::new(AtomicUsize::new(0));
+    let intl_hits = Arc::new(AtomicUsize::new(0));
+    let intl = serve(Router::new().route(
+        "/news/infinitescrollajax",
+        get({
+            let intl_hits = intl_hits.clone();
+            move || {
+                let intl_hits = intl_hits.clone();
+                async move {
+                    intl_hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+    let cn = serve(Router::new().route(
+        "/news/infinitescrollajax",
+        get({
+            let cn_hits = cn_hits.clone();
+            move || {
+                let cn_hits = cn_hits.clone();
+                async move {
+                    cn_hits.fetch_add(1, Ordering::SeqCst);
+                    ([(header::CONTENT_TYPE, "text/html")], include_str!("fixtures/verticals/bing_news.html"))
+                        .into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+    let news =
+        ratatoskr::vertical::bing::Bing::with_sites(browser::client(Duration::from_secs(5)), &[&intl, &cn]).news();
+    let first = news.search(&ratatoskr::SearchRequest::new("raspberry pi", 2)).await.unwrap();
+    assert_eq!(first.len(), 2);
+    let (intl_before, cn_before) = (intl_hits.load(Ordering::SeqCst), cn_hits.load(Ordering::SeqCst));
+    assert!(cn_before >= 1, "the Chinese deployment answered");
+    let second = news.search(&ratatoskr::SearchRequest::new("tokio", 2)).await.unwrap();
+    assert_eq!(second.len(), 2);
+    assert_eq!(cn_hits.load(Ordering::SeqCst), cn_before + 1, "the working deployment is remembered");
+    assert_eq!(intl_hits.load(Ordering::SeqCst), intl_before, "the dead one is not asked again");
 }
